@@ -1,0 +1,691 @@
+#include <Stepper.h>
+#include <math.h>
+#include <stdint.h>
+
+
+// =============================================================================
+// 1. HARDWARE E CONSTANTES GERAIS
+// =============================================================================
+
+
+// Pinos
+#define PIN_IN1         4
+#define PIN_IN2         5
+#define PIN_IN3         6
+#define PIN_IN4         7
+#define PIN_TRIG        10
+#define PIN_ECHO        11
+#define PIN_BOTAO       2   // No radar: liga/desliga | No manual: dispara uma leitura
+#define PIN_BOTAO_MODO  3   // Pino com suporte a interrupção externa no Arduino Uno/Nano
+#define PIN_POT         A0
+
+
+// Temporização dos botões
+#define DEBOUNCE_MS     50      // Ignora ruído mecânico do contato ao apertar
+#define ATRASO_TROCA_MS 3000UL  // Tempo de espera (3s) para confirmar liga/desliga ou troca de modo
+
+
+// Motor de passo (28BYJ-48), limites de giro e potenciômetro
+#define PASSOS_POR_VOLTA      2048L
+#define VELOCIDADE_RPM        12
+#define DIRECAO_MOTOR         1
+#define ATRASO_MOTOR_MS       10
+
+
+#define ANGULO_INICIAL        0               // Posição física de origem (onde o motor começa)
+#define ANGULO_MAXIMO         180             // Limite máximo de giro (reduza se os cabos esticarem)
+#define ANGULO_REPOUSO        ANGULO_INICIAL  // Ao parar, sempre volta para a origem (0°) para não enrolar cabos
+
+
+#define POT_ADC_MIN           50     // Abaixo disso já crava em ANGULO_INICIAL (antes do fim do potenciômetro)
+#define POT_ADC_MAX           973    // Acima disso já crava em ANGULO_MAXIMO (antes do fim do potenciômetro)
+#define POT_AMOSTRAS          8      // Quantidade de leituras para média (filtra ruído do ADC)
+#define POT_HISTERESE_GRAUS   3      // Só move se variar pelo menos 3°
+#define POT_TEMPO_LIBERAR_MS  200UL  // Tempo parado antes de desligar as bobinas
+#define POT_INVERTER          0      // 1 inverte o sentido do potenciômetro
+
+
+// Sensor ultrassônico (HC-SR04) e limites
+#define BAUD_RATE        9600
+#define TIMEOUT_ECHO_US  30000UL  // 30 ms (~5 m de ida e volta); evita travar o loop sem eco
+#define DIST_MAX_CM      400.0f   // Limite confiável do HC-SR04; acima disso trata como erro
+#define LIMITE_ALERTA_CM 30.0f
+#define PASSO_GRAUS      2        // Resolução da varredura automática
+
+
+// Referência geográfica (origem do radar)
+#define LAT_BASE            (-26.3044f)  // Joinville - SC
+#define LON_BASE            (-48.8487f)
+#define METROS_POR_GRAU_LAT 111320.0f
+#define DEGTORAD            (PI / 180.0f)
+
+
+// =============================================================================
+// 2. MAPA DE BITS (flagsStatus - 1 byte)
+// =============================================================================
+//  Bit 7     : modo manual (1 = manual, 0 = varredura automática)
+//  Bits 6..5 : prioridade (0 = nenhuma, 1 = baixa, 2 = média, 3 = alta)
+//  Bit 4     : erro de leitura
+//  Bit 3     : alerta de proximidade (< 30 cm)
+//  Bit 2     : setor esquerdo (121..180 graus)
+//  Bit 1     : setor central  (60..120 graus)
+//  Bit 0     : setor direito  (0..59 graus)
+
+
+#define BIT_SETOR_DIREITA  0
+#define BIT_SETOR_CENTRO   1
+#define BIT_SETOR_ESQUERDA 2
+#define BIT_ALERTA         3
+#define BIT_ERRO           4
+#define BIT_PRIORIDADE     5
+#define BIT_MANUAL         7
+
+
+// Máscaras para limpar/isolar campos específicos sem mexer nos outros bits
+#define MASK_SETORES    ((uint8_t)((1 << BIT_SETOR_DIREITA) | (1 << BIT_SETOR_CENTRO) | (1 << BIT_SETOR_ESQUERDA)))
+#define MASK_PRIORIDADE ((uint8_t)(0x03 << BIT_PRIORIDADE))
+
+
+#define PRIO_NENHUMA  0
+#define PRIO_BAIXA    1
+#define PRIO_MEDIA    2
+#define PRIO_ALTA     3
+#define PRIO_MEDIA_CM 20.0f
+#define PRIO_ALTA_CM  10.0f
+
+
+// =============================================================================
+// 3. TIPOS E VARIÁVEIS GLOBAIS
+// =============================================================================
+
+
+typedef struct {
+  int     angulo;
+  float   distanciaCm;
+  float   latitude;
+  float   longitude;
+  uint8_t flagsStatus;
+} LeituraRadar;
+
+
+typedef enum {
+  MODO_RADAR  = 0,
+  MODO_MANUAL = 1
+} ModoOperacao;
+
+
+// IN2 e IN3 entram invertidos por causa da sequência de bobinas do 28BYJ-48 no ULN2003
+Stepper motor(PASSOS_POR_VOLTA, PIN_IN1, PIN_IN3, PIN_IN2, PIN_IN4);
+static long posicaoPassos = 0;  // Guarda a posição atual relativa à origem (0°)
+
+
+// Variáveis tocadas pela interrupção precisam ser volatile para o compilador não cachear em registrador
+volatile bool          btnModoPressionado = false;
+volatile unsigned long ultimaBordaMs      = 0;
+
+
+// =============================================================================
+// 4. PROTÓTIPOS
+// =============================================================================
+
+
+// Sensor e flags
+float   lerDistanciaCm(void);
+uint8_t calcularPrioridade(float distanciaCm);
+uint8_t obterPrioridade(const LeituraRadar *dados);
+void    atualizarFlags(LeituraRadar *dados);
+
+
+// Geolocalização
+float   grausParaRadianos(float graus);
+void    polarParaCartesiano(float distanciaM, int anguloGraus, float *dNorteM, float *dLesteM);
+float   metrosParaGrausLatitude(float dNorteM);
+float   metrosParaGrausLongitude(float dLesteM);
+void    calcularGeolocalizacao(LeituraRadar *dados);
+
+
+// Motor e potenciômetro
+void    moverParaAngulo(int angulo);
+void    voltarParaOrigem(void);
+void    liberarMotor(void);
+int     lerAnguloPotenciometro(void);
+void    controlarPotenciometro(int *angulo);
+
+
+// Botões e interrupção
+void    isrBotaoModo(void);
+void    verificarBotao(bool *radarLigado, ModoOperacao modo, LeituraRadar *leitura, int angulo);
+void    verificarBotaoModo(bool radarLigado, ModoOperacao *modo, int *angulo);
+
+
+// Telemetria e fluxo do radar
+void    exibirCabecalho(void);
+void    exibirTelemetria(const LeituraRadar *dados);
+void    realizarLeitura(LeituraRadar *dados, int angulo, bool manual);
+void    desligarRadar(const LeituraRadar *ultima);
+void    avancarVarredura(int *angulo, int *direcao);
+
+
+// =============================================================================
+// 5. SENSOR ULTRASSÔNICO E BITWISE FLAGS
+// =============================================================================
+
+
+float lerDistanciaCm(void) {
+  // Pulso padrão de 10 us no TRIG para disparar o HC-SR04
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+
+
+  unsigned long duracao = pulseIn(PIN_ECHO, HIGH, TIMEOUT_ECHO_US);
+  if (duracao == 0) {
+    return -1.0f;
+  }
+
+
+  // Velocidade do som (~0,0343 cm/us) dividida por 2 (ida e volta do pulso)
+  float cm = (float)duracao * 0.0343f / 2.0f;
+  return (cm > DIST_MAX_CM) ? -1.0f : cm;
+}
+
+
+uint8_t calcularPrioridade(float distanciaCm) {
+  if (distanciaCm < 0.0f)          return PRIO_NENHUMA;
+  if (distanciaCm < PRIO_ALTA_CM)  return PRIO_ALTA;
+  if (distanciaCm < PRIO_MEDIA_CM) return PRIO_MEDIA;
+  return PRIO_BAIXA;
+}
+
+
+uint8_t obterPrioridade(const LeituraRadar *dados) {
+  return (uint8_t)((dados->flagsStatus & MASK_PRIORIDADE) >> BIT_PRIORIDADE);
+}
+
+
+void atualizarFlags(LeituraRadar *dados) {
+  // Limpa tudo exceto BIT_MANUAL (bit 7), que já foi definido antes da leitura
+  uint8_t mascaraLimpeza = MASK_SETORES | (1 << BIT_ALERTA) | (1 << BIT_ERRO) | MASK_PRIORIDADE;
+  dados->flagsStatus &= (uint8_t)(~mascaraLimpeza);
+
+
+  if (dados->distanciaCm < 0.0f) {
+    dados->flagsStatus |= (uint8_t)(1 << BIT_ERRO);
+    return;
+  }
+
+
+  // Define em qual fatia de 0..180 o alvo está
+  if (dados->angulo < 60) {
+    dados->flagsStatus |= (uint8_t)(1 << BIT_SETOR_DIREITA);
+  } else if (dados->angulo <= 120) {
+    dados->flagsStatus |= (uint8_t)(1 << BIT_SETOR_CENTRO);
+  } else {
+    dados->flagsStatus |= (uint8_t)(1 << BIT_SETOR_ESQUERDA);
+  }
+
+
+  if (dados->distanciaCm < LIMITE_ALERTA_CM) {
+    dados->flagsStatus |= (uint8_t)(1 << BIT_ALERTA);
+  }
+
+
+  dados->flagsStatus |= (uint8_t)(calcularPrioridade(dados->distanciaCm) << BIT_PRIORIDADE);
+}
+
+
+// =============================================================================
+// 6. GEOLOCALIZAÇÃO (POLAR -> CARTESIANO -> LAT/LON)
+// =============================================================================
+
+
+float grausParaRadianos(float graus) {
+  return graus * DEGTORAD;
+}
+
+
+void polarParaCartesiano(float distanciaM, int anguloGraus, float *dNorteM, float *dLesteM) {
+  // 0 graus aponta para Leste, 90 para Norte e 180 para Oeste
+  float theta = grausParaRadianos((float)anguloGraus);
+  *dLesteM = distanciaM * cosf(theta);
+  *dNorteM = distanciaM * sinf(theta);
+}
+
+
+float metrosParaGrausLatitude(float dNorteM) {
+  return dNorteM / METROS_POR_GRAU_LAT;
+}
+
+
+float metrosParaGrausLongitude(float dLesteM) {
+  // Os meridianos se estreitam longe do Equador, por isso o ajuste por cos(latitude)
+  float metrosPorGrauLon = METROS_POR_GRAU_LAT * cosf(grausParaRadianos(LAT_BASE));
+  return dLesteM / metrosPorGrauLon;
+}
+
+
+void calcularGeolocalizacao(LeituraRadar *dados) {
+  // Em caso de erro de leitura, devolve a própria posição base do sensor
+  if (dados->flagsStatus & (1 << BIT_ERRO)) {
+    dados->latitude  = LAT_BASE;
+    dados->longitude = LON_BASE;
+    return;
+  }
+
+
+  float dNorte, dLeste;
+  polarParaCartesiano(dados->distanciaCm / 100.0f, dados->angulo, &dNorte, &dLeste);
+
+
+  dados->latitude  = LAT_BASE + metrosParaGrausLatitude(dNorte);
+  dados->longitude = LON_BASE + metrosParaGrausLongitude(dLeste);
+}
+
+
+// =============================================================================
+// 7. CONTROLE DO MOTOR E POTENCIÔMETRO
+// =============================================================================
+
+
+void moverParaAngulo(int angulo) {
+  // Trava de segurança: nunca permite girar fora de [ANGULO_INICIAL..ANGULO_MAXIMO]
+  angulo = constrain(angulo, ANGULO_INICIAL, ANGULO_MAXIMO);
+
+
+  long alvo  = ((long)angulo * PASSOS_POR_VOLTA + 180L) / 360L;
+  long delta = alvo - posicaoPassos;
+
+
+  if (delta != 0) {
+    motor.step((int)(DIRECAO_MOTOR * delta));
+    posicaoPassos = alvo;
+  }
+}
+
+
+void voltarParaOrigem(void) {
+  // Desfaz exatamente os passos acumulados até voltar a 0°, mantendo os cabos desenrolados
+  moverParaAngulo(ANGULO_REPOUSO);
+  liberarMotor();
+}
+
+
+void liberarMotor(void) {
+  // Desenergiza as bobinas para economizar corrente e evitar aquecimento parado
+  digitalWrite(PIN_IN1, LOW);
+  digitalWrite(PIN_IN2, LOW);
+  digitalWrite(PIN_IN3, LOW);
+  digitalWrite(PIN_IN4, LOW);
+}
+
+
+int lerAnguloPotenciometro(void) {
+  // Média simples para evitar que ruído elétrico faça o ângulo ficar pulando
+  long soma = 0;
+  for (int i = 0; i < POT_AMOSTRAS; i++) {
+    soma += analogRead(PIN_POT);
+  }
+  int leitura = (int)(soma / POT_AMOSTRAS);
+
+
+  if (POT_INVERTER) {
+    leitura = 1023 - leitura;
+  }
+
+
+  // Corta as pontas do curso: o motor chega nos limites antes do potenciômetro bater no fim
+  leitura = constrain(leitura, POT_ADC_MIN, POT_ADC_MAX);
+
+
+  long faixaAdc = (long)(POT_ADC_MAX - POT_ADC_MIN);
+  long faixaAng = (long)(ANGULO_MAXIMO - ANGULO_INICIAL);
+  return (int)(ANGULO_INICIAL + ((long)(leitura - POT_ADC_MIN) * faixaAng + (faixaAdc / 2L)) / faixaAdc);
+}
+
+
+void controlarPotenciometro(int *angulo) {
+  static unsigned long ultimoMovimentoMs = 0;
+  static bool          motorEnergizado   = false;
+
+
+  int alvo = lerAnguloPotenciometro();
+  int diff = abs(alvo - *angulo);
+
+
+  // Move se passar da histerese; nos extremos garante que encoste mesmo faltando menos graus
+  bool atingiuExtremo = (alvo == ANGULO_INICIAL || alvo == ANGULO_MAXIMO) && (alvo != *angulo);
+  if (diff >= POT_HISTERESE_GRAUS || atingiuExtremo) {
+    *angulo = alvo;
+    moverParaAngulo(*angulo);
+    ultimoMovimentoMs = millis();
+    motorEnergizado   = true;
+
+
+    Serial.print(F("# Angulo: "));
+    Serial.print(*angulo);
+    Serial.println(F(" graus"));
+    return;
+  }
+
+
+  // Potenciômetro estabilizou: corta a corrente das bobinas para não vibrar nem esquentar
+  if (motorEnergizado && (millis() - ultimoMovimentoMs) >= POT_TEMPO_LIBERAR_MS) {
+    liberarMotor();
+    motorEnergizado = false;
+  }
+}
+
+
+// =============================================================================
+// 8. BOTÕES E INTERRUPÇÃO (NÃO-BLOQUEANTE COM millis)
+// =============================================================================
+
+
+void isrBotaoModo(void) {
+  // ISR enxuta: só faz debounce simples e levanta a flag para o loop tratar
+  unsigned long agora = millis();
+  if ((agora - ultimaBordaMs) > DEBOUNCE_MS && digitalRead(PIN_BOTAO_MODO) == LOW) {
+    btnModoPressionado = true;
+  }
+  ultimaBordaMs = agora;
+}
+
+
+void verificarBotao(bool *radarLigado, ModoOperacao modo, LeituraRadar *leitura, int angulo) {
+  static int           estadoAnterior = HIGH;
+  static unsigned long ultimoToque    = 0;
+  static bool          contando       = false;
+  static unsigned long inicioContagem = 0;
+  static int           ultimoSegundo  = 0;
+
+
+  // No modo manual o botão não desliga o radar; cancela eventual contagem pendente
+  if (*radarLigado && modo == MODO_MANUAL) {
+    contando = false;
+  }
+
+
+  int estado = digitalRead(PIN_BOTAO);
+  unsigned long agora = millis();
+
+
+  // Detecta borda de descida (botão com INPUT_PULLUP vai de HIGH para LOW)
+  bool apertou = (estadoAnterior == HIGH && estado == LOW);
+  if (!contando && apertou && (agora - ultimoToque) > DEBOUNCE_MS) {
+    ultimoToque = agora;
+
+
+    // No manual, o clique dispara apenas uma leitura pontual
+    if (*radarLigado && modo == MODO_MANUAL) {
+      realizarLeitura(leitura, angulo, true);
+      estadoAnterior = estado;
+      return;
+    }
+
+
+    // No radar (ou desligado), inicia contagem regressiva para ligar/desligar
+    contando       = true;
+    inicioContagem = agora;
+    ultimoSegundo  = (int)(ATRASO_TROCA_MS / 1000UL);
+
+
+    Serial.print(F("# "));
+    Serial.print(*radarLigado ? F("Desligando em ") : F("Ligando em "));
+    Serial.print(ultimoSegundo);
+    Serial.println(F(" s..."));
+  }
+  estadoAnterior = estado;
+
+
+  if (!contando) {
+    return;
+  }
+
+
+  // Acompanha a contagem regressiva sem travar o loop com delay()
+  unsigned long decorrido = millis() - inicioContagem;
+  if (decorrido < ATRASO_TROCA_MS) {
+    int restante = (int)((ATRASO_TROCA_MS - decorrido + 999UL) / 1000UL);
+    if (restante < ultimoSegundo) {
+      ultimoSegundo = restante;
+      Serial.print(F("# "));
+      Serial.println(restante);
+    }
+    return;
+  }
+
+
+  // Contagem terminou: efetiva a troca de estado
+  contando     = false;
+  *radarLigado = !(*radarLigado);
+
+
+  if (*radarLigado) {
+    Serial.println(F("# RADAR LIGADO"));
+    exibirCabecalho();
+  } else {
+    desligarRadar(leitura);
+  }
+}
+
+
+void verificarBotaoModo(bool radarLigado, ModoOperacao *modo, int *angulo) {
+  static bool          contandoTroca = false;
+  static unsigned long inicioTroca   = 0;
+  static uint8_t       ultimoSeg     = 0;
+
+
+  // Lê e zera a flag da ISR de forma atômica para evitar perder um clique no meio do caminho
+  bool novoAperto = false;
+  noInterrupts();
+  if (btnModoPressionado) {
+    novoAperto         = true;
+    btnModoPressionado = false;
+  }
+  interrupts();
+
+
+  // Troca de modo só faz sentido com o sistema ligado
+  if (!radarLigado) {
+    contandoTroca = false;
+    ultimoSeg     = 0;
+    return;
+  }
+
+
+  if (novoAperto && !contandoTroca) {
+    contandoTroca = true;
+    inicioTroca   = millis();
+    ultimoSeg     = 1;
+    Serial.println(*modo == MODO_RADAR ? F("# Mudando para MODO MANUAL: 1.")
+                                       : F("# Voltando para MODO RADAR: 1."));
+  }
+
+
+  if (!contandoTroca) {
+    return;
+  }
+
+
+  // Contagem progressiva (1, 2, 3) durante a transição
+  unsigned long decorrido = millis() - inicioTroca;
+  uint8_t seg = (uint8_t)(decorrido / 1000UL) + 1;
+  if (seg > 3) {
+    seg = 3;
+  }
+
+
+  if (seg > ultimoSeg) {
+    ultimoSeg = seg;
+    Serial.print(F("# "));
+    Serial.print(ultimoSeg);
+    Serial.println('.');
+  }
+
+
+  if (decorrido >= ATRASO_TROCA_MS) {
+    contandoTroca = false;
+    ultimoSeg     = 0;
+
+
+    // Descarta cliques extras que tenham acontecido durante os 3s de espera
+    noInterrupts();
+    btnModoPressionado = false;
+    interrupts();
+
+
+    if (*modo == MODO_RADAR) {
+      *modo   = MODO_MANUAL;
+      *angulo = lerAnguloPotenciometro();
+      moverParaAngulo(*angulo);
+      liberarMotor();
+      Serial.print(F("# MODO MANUAL - Angulo: "));
+      Serial.print(*angulo);
+      Serial.println(F(" graus"));
+    } else {
+      *modo = MODO_RADAR;
+      Serial.println(F("# MODO RADAR"));
+    }
+  }
+}
+
+
+// =============================================================================
+// 9. TELEMETRIA, LEITURA E VARREDURA
+// =============================================================================
+// Padrão na Serial: linhas de status começam com '#' para facilitar ignorá-las
+// se os dados forem importados como CSV.
+
+
+void exibirCabecalho(void) {
+  Serial.println(F("angulo,distanciaCm,latitude,longitude,prioridade"));
+}
+
+
+void exibirTelemetria(const LeituraRadar *dados) {
+  Serial.print(dados->angulo);
+  Serial.print(',');
+
+
+  if (dados->flagsStatus & (1 << BIT_ERRO)) {
+    Serial.print(F("ERRO"));
+  } else {
+    Serial.print(dados->distanciaCm, 1);
+  }
+
+
+  Serial.print(',');
+  Serial.print(dados->latitude, 6);
+  Serial.print(',');
+  Serial.print(dados->longitude, 6);
+  Serial.print(',');
+  Serial.println(obterPrioridade(dados));
+}
+
+
+void realizarLeitura(LeituraRadar *dados, int angulo, bool manual) {
+  dados->angulo      = angulo;
+  dados->flagsStatus = manual ? (uint8_t)(1 << BIT_MANUAL) : 0;
+
+
+  moverParaAngulo(angulo);
+  delay(ATRASO_MOTOR_MS);
+
+
+  dados->distanciaCm = lerDistanciaCm();
+  atualizarFlags(dados);
+  calcularGeolocalizacao(dados);
+  exibirTelemetria(dados);
+}
+
+
+void desligarRadar(const LeituraRadar *ultima) {
+  Serial.print(F("# Retornando para a origem ("));
+  Serial.print(ANGULO_REPOUSO);
+  Serial.println(F(" graus) para proteger os cabos..."));
+
+
+  voltarParaOrigem();
+
+
+  Serial.println(F("# RADAR DESLIGADO - ultima leitura:"));
+  exibirTelemetria(ultima);
+}
+
+
+void avancarVarredura(int *angulo, int *direcao) {
+  *angulo += *direcao;
+
+
+  // Ao chegar em 180°, retorna direto para a origem (0°) pelo caminho inverso para não enrolar os cabos
+  if (*angulo > ANGULO_MAXIMO) {
+    Serial.println(F("# Fim da varredura (180 graus) - voltando para a origem (0 graus)..."));
+    moverParaAngulo(ANGULO_INICIAL);
+    *angulo  = ANGULO_INICIAL;
+    *direcao = PASSO_GRAUS;
+  } else if (*angulo < ANGULO_INICIAL) {
+    *angulo  = ANGULO_INICIAL;
+    *direcao = PASSO_GRAUS;
+  }
+}
+
+
+// =============================================================================
+// 10. SETUP E LOOP PRINCIPAL
+// =============================================================================
+
+
+void setup() {
+  Serial.begin(BAUD_RATE);
+
+
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  pinMode(PIN_BOTAO, INPUT_PULLUP);
+  pinMode(PIN_BOTAO_MODO, INPUT_PULLUP);
+
+
+  // CHANGE captura subida e descida para o debounce na ISR atualizar ultimaBordaMs nos dois momentos
+  attachInterrupt(digitalPinToInterrupt(PIN_BOTAO_MODO), isrBotaoModo, CHANGE);
+
+
+  motor.setSpeed(VELOCIDADE_RPM);
+  liberarMotor();
+}
+
+
+void loop() {
+  static int          angulo      = ANGULO_INICIAL;
+  static int          direcao     = PASSO_GRAUS;
+  static bool         radarLigado = false;
+  static ModoOperacao modo        = MODO_RADAR;
+  static LeituraRadar leitura     = {ANGULO_INICIAL, -1.0f, LAT_BASE, LON_BASE, (1 << BIT_ERRO)};
+
+
+  // 1) Sempre escuta os botões primeiro
+  verificarBotao(&radarLigado, modo, &leitura, angulo);
+  verificarBotaoModo(radarLigado, &modo, &angulo);
+
+
+  // 2) Quando parado/desligado, garante que a próxima partida recomece da origem (0°)
+  if (!radarLigado) {
+    modo    = MODO_RADAR;
+    angulo  = ANGULO_INICIAL;
+    direcao = PASSO_GRAUS;
+    return;
+  }
+
+
+  // 3) Modo manual: só acompanha o potenciômetro (a medição acontece no clique do botão)
+  if (modo == MODO_MANUAL) {
+    controlarPotenciometro(&angulo);
+    return;
+  }
+
+
+  // 4) Modo radar: mede no ângulo atual e avança a varredura
+  realizarLeitura(&leitura, angulo, false);
+  avancarVarredura(&angulo, &direcao);
+}
